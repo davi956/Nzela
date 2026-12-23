@@ -1,6 +1,5 @@
 
 name: Build Nzela APK - New Version
-
 on:
   push:
     branches:
