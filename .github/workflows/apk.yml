@@ -3,8 +3,7 @@ name: Build Nzela APK - New Version
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
 
 jobs:
@@ -27,16 +26,13 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Get dependencies
-        run: flutter pub get
+      - name: Build APK
+        run: bash build.sh
 
-      - name: Build Release APK
-        run: flutter build apk --release
-
-      - name: Upload new APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: nzela-apk-v2
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: nzela/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 30
