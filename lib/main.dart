@@ -1,18 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'config.dart';
 
 const navy = Color(0xFF14213D), yel = Color(0xFFFFC627);
 const grn = Color(0xFF1B7F4B), org = Color(0xFFA85400), red = Color(0xFFC62828);
-final center = LatLng(-4.3217, 15.3125);
+final center = LatLng(5, 20);
 const dm = Distance();
+double meters(LatLng a, LatLng b) => dm.as(LengthUnit.Meter, a, b);
+Future<SharedPreferences> get sp => SharedPreferences.getInstance();
 
 class Rep {
   final LatLng p;
@@ -21,55 +23,100 @@ class Rep {
   Rep(this.p, this.type, this.sev, this.t, [this.by = '']);
 }
 
+class Place {
+  final String name;
+  final LatLng p;
+  Place(this.name, this.p);
+}
+
+class Step {
+  final LatLng p;
+  final String text;
+  final double dist;
+  Step(this.p, this.text, this.dist);
+}
+
 class Opt {
   final List<LatLng> pts;
+  final List<Step> steps;
   final double min, km;
   final int pen;
-  Opt(this.pts, this.min, this.km, this.pen);
+  Opt(this.pts, this.steps, this.min, this.km, this.pen);
   double get total => min + pen;
 }
 
-final localReps = <Rep>[];
-String get fs =>
-    'https://firestore.googleapis.com/v1/projects/$firestoreProjectId/databases/(default)/documents/reports';
+class Cl {
+  final LatLng c;
+  final int n;
+  final String sev;
+  Cl(this.c, this.n, this.sev);
+  bool get hot => n >= 3;
+  int get pen => math.min(60, (sev == 'Bloqué' ? 25 : (sev == 'Lent' ? 12 : 5)) + 5 * (n - 1));
+}
 
+int sevRank(String s) => s == 'Bloqué' ? 2 : (s == 'Lent' ? 1 : 0);
 Color sevColor(String s) => s == 'Bloqué' ? red : (s == 'Lent' ? org : grn);
 
-Future<LatLng> locate() async {
+List<Cl> clusters(List<Rep> reps) {
+  final used = <int>{};
+  final out = <Cl>[];
+  for (var i = 0; i < reps.length; i++) {
+    if (used.contains(i)) continue;
+    final g = <int>[for (var j = 0; j < reps.length; j++) if (!used.contains(j) && meters(reps[i].p, reps[j].p) < 300) j];
+    used.addAll(g);
+    var la = 0.0, ln = 0.0;
+    var worst = 'Léger';
+    for (final j in g) {
+      la += reps[j].p.latitude;
+      ln += reps[j].p.longitude;
+      if (sevRank(reps[j].sev) > sevRank(worst)) worst = reps[j].sev;
+    }
+    out.add(Cl(LatLng(la / g.length, ln / g.length), g.length, worst));
+  }
+  return out;
+}
+
+final localReps = <Rep>[];
+String get fsBase => 'https://firestore.googleapis.com/v1/projects/$firestoreProjectId/databases/(default)/documents';
+String cellOf(LatLng p) => '${p.latitude.floor()}_${p.longitude.floor()}';
+
+Future<LatLng?> locate() async {
   try {
     var p = await Geolocator.checkPermission();
     if (p == LocationPermission.denied) p = await Geolocator.requestPermission();
-    if (p == LocationPermission.denied || p == LocationPermission.deniedForever) {
-      return center;
-    }
+    if (p == LocationPermission.denied || p == LocationPermission.deniedForever) return null;
     final x = await Geolocator.getCurrentPosition();
     return LatLng(x.latitude, x.longitude);
   } catch (_) {
-    return center;
+    return null;
   }
 }
 
-Future<List<Rep>> loadReports() async {
+Future<List<Rep>> loadReports(List<LatLng> around) async {
   final cut = DateTime.now().subtract(const Duration(hours: 2));
-  if (firestoreProjectId.isEmpty) {
-    return localReps.where((r) => r.t.isAfter(cut)).toList();
-  }
+  if (firestoreProjectId.isEmpty) return localReps.where((r) => r.t.isAfter(cut)).toList();
+  final cells = <String>{
+    for (final p in around) for (var dy = -1; dy <= 1; dy++) for (var dx = -1; dx <= 1; dx++) '${p.latitude.floor() + dy}_${p.longitude.floor() + dx}'
+  }.take(30).toList();
   try {
-    final r = await http.get(Uri.parse('$fs?key=$firebaseApiKey&pageSize=300'));
-    final docs = (jsonDecode(r.body)['documents'] ?? []) as List;
-    return docs
-        .map((d) {
-          final f = d['fields'];
-          return Rep(
-              LatLng((f['lat']['doubleValue'] as num).toDouble(),
-                  (f['lng']['doubleValue'] as num).toDouble()),
-              f['type']['stringValue'],
-              f['sev']['stringValue'],
-              DateTime.parse(f['t']['stringValue']),
-              f['by']?['stringValue'] ?? '');
-        })
-        .where((x) => x.t.isAfter(cut))
-        .toList();
+    final r = await http.post(Uri.parse('$fsBase:runQuery?key=$firebaseApiKey'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'structuredQuery': {
+            'from': [{'collectionId': 'reports'}],
+            'where': {'fieldFilter': {'field': {'fieldPath': 'cell'}, 'op': 'IN', 'value': {'arrayValue': {'values': [for (final c in cells) {'stringValue': c}]}}}},
+            'limit': 400
+          }
+        }));
+    final out = <Rep>[];
+    for (final e in jsonDecode(r.body) as List) {
+      final f = e['document']?['fields'];
+      if (f == null) continue;
+      final t = DateTime.parse(f['t']['stringValue']);
+      if (t.isBefore(cut)) continue;
+      out.add(Rep(LatLng((f['lat']['doubleValue'] as num).toDouble(), (f['lng']['doubleValue'] as num).toDouble()), f['type']['stringValue'], f['sev']['stringValue'], t, f['by']?['stringValue'] ?? ''));
+    }
+    return out;
   } catch (_) {
     return [];
   }
@@ -81,12 +128,13 @@ Future<bool> sendReport(Rep r) async {
     return true;
   }
   try {
-    final res = await http.post(Uri.parse('$fs?key=$firebaseApiKey'),
+    final res = await http.post(Uri.parse('$fsBase/reports?key=$firebaseApiKey'),
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({
           'fields': {
             'lat': {'doubleValue': r.p.latitude},
             'lng': {'doubleValue': r.p.longitude},
+            'cell': {'stringValue': cellOf(r.p)},
             'type': {'stringValue': r.type},
             'sev': {'stringValue': r.sev},
             'by': {'stringValue': r.by},
@@ -99,37 +147,81 @@ Future<bool> sendReport(Rep r) async {
   }
 }
 
-Future<LatLng?> geocode(String q) async {
-  final u = Uri.https('nominatim.openstreetmap.org', '/search',
-      {'q': '$q, Kinshasa', 'format': 'json', 'limit': '1'});
-  final l = jsonDecode((await http.get(u, headers: {'User-Agent': 'nzela-app'})).body) as List;
-  if (l.isEmpty) return null;
-  return LatLng(double.parse(l[0]['lat']), double.parse(l[0]['lon']));
+Future<List<Place>> search(String q, LatLng bias) async {
+  final u = Uri.https('photon.komoot.io', '/api/', {'q': q, 'limit': '6', 'lang': 'fr', 'lat': '${bias.latitude}', 'lon': '${bias.longitude}'});
+  final j = jsonDecode((await http.get(u)).body);
+  return [
+    for (final f in j['features'])
+      Place(
+          [f['properties']['name'], f['properties']['street'], f['properties']['city'], f['properties']['country']].where((x) => x != null && x.toString().isNotEmpty).toSet().join(', '),
+          LatLng((f['geometry']['coordinates'][1] as num).toDouble(), (f['geometry']['coordinates'][0] as num).toDouble()))
+  ];
+}
+
+Future<String> country(LatLng p) async {
+  try {
+    final u = Uri.https('photon.komoot.io', '/reverse', {'lat': '${p.latitude}', 'lon': '${p.longitude}'});
+    final j = jsonDecode((await http.get(u)).body);
+    return (j['features'][0]['properties']['countrycode'] ?? '').toString().toUpperCase();
+  } catch (_) {
+    return '';
+  }
+}
+
+String instr(dynamic s) {
+  final m = s['maneuver'];
+  final t = m['type'] as String, md = (m['modifier'] ?? '') as String, n = (s['name'] ?? '') as String;
+  final on = n.isEmpty ? '' : ' sur $n';
+  const dirs = {'left': 'à gauche', 'right': 'à droite', 'slight left': 'légèrement à gauche', 'slight right': 'légèrement à droite', 'sharp left': 'franchement à gauche', 'sharp right': 'franchement à droite'};
+  if (t == 'depart') return 'Démarrez$on';
+  if (t == 'arrive') return 'Vous êtes arrivé';
+  if (t == 'roundabout' || t == 'rotary') return 'Prenez le rond-point$on';
+  if (md == 'uturn') return 'Faites demi-tour$on';
+  if (md == 'straight' || t == 'continue' || t == 'new name' || !dirs.containsKey(md)) return 'Continuez tout droit$on';
+  return 'Tournez ${dirs[md]}$on';
 }
 
 Future<List<Opt>> routes(LatLng a, LatLng b, List<Rep> reps) async {
-  final u =
-      'https://router.project-osrm.org/route/v1/driving/${a.longitude},${a.latitude};${b.longitude},${b.latitude}?alternatives=3&overview=full&geometries=geojson';
+  final u = 'https://router.project-osrm.org/route/v1/driving/${a.longitude},${a.latitude};${b.longitude},${b.latitude}?alternatives=3&overview=full&geometries=geojson&steps=true';
   final j = jsonDecode((await http.get(Uri.parse(u))).body);
+  final cls = clusters(reps);
   final out = <Opt>[];
   for (final r in j['routes']) {
-    final pts = (r['geometry']['coordinates'] as List)
-        .map((c) => LatLng((c[1] as num).toDouble(), (c[0] as num).toDouble()))
-        .toList();
+    final pts = (r['geometry']['coordinates'] as List).map((c) => LatLng((c[1] as num).toDouble(), (c[0] as num).toDouble())).toList();
+    final steps = [
+      for (final s in r['legs'][0]['steps']) Step(LatLng((s['maneuver']['location'][1] as num).toDouble(), (s['maneuver']['location'][0] as num).toDouble()), instr(s), (s['distance'] as num).toDouble())
+    ];
     var pen = 0;
-    for (final x in reps) {
-      if (pts.any((p) => dm.as(LengthUnit.Meter, p, x.p) < 150)) {
-        pen += x.sev == 'Bloqué' ? 25 : (x.sev == 'Lent' ? 12 : 5);
-      }
+    for (final c in cls) {
+      if (pts.any((p) => meters(p, c.c) < 200)) pen += c.pen;
     }
-    out.add(Opt(pts, (r['duration'] as num) / 60, (r['distance'] as num) / 1000, pen));
+    out.add(Opt(pts, steps, (r['duration'] as num) / 60, (r['distance'] as num) / 1000, pen));
   }
   out.sort((x, y) => x.total.compareTo(y.total));
   return out;
 }
 
-Future<SharedPreferences> get sp => SharedPreferences.getInstance();
-const places = ['Gombe', 'Gare centrale', 'Limete', 'Ngaliema', 'Aéroport de N’djili', 'Marché central', 'UPN', 'Université de Kinshasa', 'Matete', 'Lemba'];
+const motoCc = {'CD', 'NG', 'UG', 'KE', 'TZ', 'RW', 'BJ', 'TG', 'CM', 'GH', 'CI', 'SN', 'ML', 'BF', 'NE', 'TD', 'CG', 'GA', 'BI', 'ET', 'MG', 'VN', 'TH', 'KH', 'ID', 'IN', 'PK', 'BD', 'NP', 'LK', 'PH', 'CO', 'MM', 'LA'};
+const metroCc = {'FR', 'GB', 'JP', 'DE', 'US', 'CN', 'ES', 'IT', 'RU', 'EG', 'KR', 'MX', 'BR', 'CA', 'AT', 'BE', 'NL', 'CH', 'TR', 'AE', 'SG', 'HK', 'TW', 'AR', 'CL', 'PL', 'SE', 'DZ', 'IN'};
+const collectiveCc = {'CD', 'CG', 'NG', 'GH', 'CM', 'SN', 'CI', 'KE', 'UG', 'TZ', 'ZM', 'ZW', 'ML', 'BF', 'GA', 'HT'};
+
+class Mode {
+  final String name, note;
+  final int min;
+  Mode(this.name, this.min, this.note);
+}
+
+List<Mode> modes(String cc, Opt o) {
+  final tot = o.total, base = o.min, km = o.km;
+  final l = <Mode>[];
+  if (collectiveCc.contains(cc)) l.add(Mode('Taxi ou bus', (tot * 1.15).round(), 'Économique, mais pris dans les bouchons'));
+  l.add(Mode('Voiture', tot.round(), 'Subit tout le trafic signalé'));
+  if (motoCc.contains(cc) && km <= 40) l.add(Mode('Moto-taxi', (base * 0.65 + (tot - base) * 0.4).round(), 'Passe entre les files. Casque conseillé'));
+  if (metroCc.contains(cc) && km >= 2) l.add(Mode('Métro ou train', (base * 0.8 + 10).round(), 'Évite la route. Vérifiez les horaires'));
+  if (km <= 3) l.add(Mode('À pied', (km * 12).round(), 'Aucun bouchon'));
+  l.sort((a, b) => a.min.compareTo(b.min));
+  return l;
+}
 
 void main() => runApp(const NzelaApp());
 
@@ -144,18 +236,19 @@ class NzelaApp extends StatelessWidget {
       );
 }
 
-Widget trafficMap(LatLng c, {MapController? mc, List<Marker> markers = const [], List<Polyline> lines = const []}) =>
-    FlutterMap(
+Widget trafficMap(LatLng c, {MapController? mc, double zoom = 14, List<Marker> markers = const [], List<Polyline> lines = const [], List<CircleMarker> circles = const []}) => FlutterMap(
       mapController: mc,
-      options: MapOptions(initialCenter: c, initialZoom: 14),
+      options: MapOptions(initialCenter: c, initialZoom: zoom),
       children: [
         TileLayer(urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', userAgentPackageName: 'com.nzela.app'),
+        CircleLayer(circles: circles),
         PolylineLayer(polylines: lines),
         MarkerLayer(markers: markers),
       ],
     );
 
 Marker pin(LatLng p, IconData i, Color c) => Marker(point: p, width: 32, height: 32, child: Icon(i, color: c, size: 30));
+List<CircleMarker> hotCircles(List<Rep> r) => [for (final c in clusters(r)) if (c.hot) CircleMarker(point: c.c, radius: 200, useRadiusInMeter: true, color: const Color(0x4DC62828), borderColor: red, borderStrokeWidth: 2)];
 
 Widget jam(Color c, String a, String b, String t, {VoidCallback? tap, bool sel = false}) => ListTile(
       dense: true,
@@ -170,29 +263,71 @@ Widget jam(Color c, String a, String b, String t, {VoidCallback? tap, bool sel =
     );
 
 Widget bigButton(String t, VoidCallback f, {bool dark = false}) => FilledButton(
-      style: FilledButton.styleFrom(
-          backgroundColor: dark ? navy : yel,
-          foregroundColor: dark ? Colors.white : navy,
-          minimumSize: const Size.fromHeight(56),
-          textStyle: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+      style: FilledButton.styleFrom(backgroundColor: dark ? navy : yel, foregroundColor: dark ? Colors.white : navy, minimumSize: const Size.fromHeight(56), textStyle: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
       onPressed: f,
       child: Text(t),
     );
 
-Widget sheet(List<Widget> kids) => Container(
-      padding: const EdgeInsets.all(20),
-      decoration: const BoxDecoration(color: Colors.white, borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
-      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: kids),
+Widget sheet(List<Widget> kids) => Builder(
+    builder: (c) => Container(
+          padding: const EdgeInsets.all(20),
+          constraints: BoxConstraints(maxHeight: MediaQuery.of(c).size.height * 0.6),
+          decoration: const BoxDecoration(color: Colors.white, borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
+          child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: kids)),
+        ));
+
+Widget redBanner(String t) => Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(color: red, borderRadius: BorderRadius.circular(16)),
+      child: Row(children: [
+        const Icon(Icons.warning_amber_rounded, color: Colors.white, size: 32),
+        const SizedBox(width: 12),
+        Expanded(child: Text(t, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 16))),
+      ]),
     );
 
+String hotText(LatLng from, Cl c) => 'ALERTE ROUGE : ${c.n} personnes signalent un gros embouteillage à ${(meters(from, c.c) / 1000).toStringAsFixed(1)} km';
+List<Cl> hotsNear(LatLng h, List<Rep> r, double maxM) => (clusters(r).where((c) => c.hot && meters(h, c.c) < maxM).toList()..sort((a, b) => meters(h, a.c).compareTo(meters(h, b.c))));
 Future<T?> go<T>(BuildContext c, Widget w) => Navigator.push<T>(c, MaterialPageRoute(builder: (_) => w));
-
-List<Rep> nearest(LatLng h, List<Rep> r) => [...r]..sort((a, b) => dm.as(LengthUnit.Meter, h, a.p).compareTo(dm.as(LengthUnit.Meter, h, b.p)));
+List<Rep> nearest(LatLng h, List<Rep> r) => [...r]..sort((a, b) => meters(h, a.p).compareTo(meters(h, b.p)));
 
 Widget repTile(LatLng h, Rep r) {
-  final km = dm.as(LengthUnit.Meter, h, r.p) / 1000;
+  final km = meters(h, r.p) / 1000;
   final m = DateTime.now().difference(r.t).inMinutes;
   return jam(sevColor(r.sev), r.type, 'à ${km.toStringAsFixed(1)} km, ${r.sev}${r.by.isEmpty ? '' : ', par ${r.by}'}', 'il y a $m min');
+}
+
+int _searchId = 0;
+
+class PlaceField extends StatelessWidget {
+  final LatLng bias;
+  final String hint;
+  final void Function(Place) onPick;
+  const PlaceField({super.key, required this.bias, required this.hint, required this.onPick});
+  @override
+  Widget build(BuildContext context) => Autocomplete<Place>(
+        displayStringForOption: (p) => p.name,
+        optionsBuilder: (v) async {
+          final q = v.text.trim();
+          if (q.length < 3) return const <Place>[];
+          final id = ++_searchId;
+          await Future.delayed(const Duration(milliseconds: 450));
+          if (id != _searchId) return const <Place>[];
+          try {
+            return await search(q, bias);
+          } catch (_) {
+            return const <Place>[];
+          }
+        },
+        fieldViewBuilder: (ctx, c, f, _) => TextField(
+          controller: c,
+          focusNode: f,
+          decoration: InputDecoration(hintText: hint, filled: true, fillColor: Colors.white, prefixIcon: const Icon(Icons.search), border: OutlineInputBorder(borderRadius: BorderRadius.circular(16), borderSide: BorderSide.none)),
+        ),
+        onSelected: onPick,
+      );
 }
 
 class Shell extends StatefulWidget {
@@ -225,42 +360,51 @@ class _ShellState extends State<Shell> {
   Future<void> init() async {
     pseudo = (await sp).getString('pseudo') ?? '';
     await relocate();
-    await refresh();
   }
 
   Future<void> relocate() async {
     final p = await locate();
     if (!mounted) return;
     setState(() => pos = p);
-    try {
-      mc.move(p, 15);
-    } catch (_) {}
+    if (p != null) {
+      try {
+        mc.move(p, 15);
+      } catch (_) {}
+    }
+    await refresh();
   }
 
   Future<void> refresh() async {
-    final r = await loadReports();
+    if (pos == null) return;
+    final r = await loadReports([pos!]);
     if (mounted) setState(() => reps = r);
   }
 
   LatLng get here => pos ?? center;
 
+  void msg(String t) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
+
   Future<void> report() async {
-    final ok = await go<bool>(context, ReportScreen(here, pseudo));
+    if (pos == null) return msg('Activez la localisation pour signaler un bouchon.');
+    final ok = await go<bool>(context, ReportScreen(pos!, pseudo));
     if (ok == true) refresh();
+  }
+
+  Future<void> route(Place p) async {
+    if (pos == null) return msg('Activez la localisation pour calculer un itinéraire.');
+    await go(context, RouteScreen(p, pos!, reps));
   }
 
   @override
   Widget build(BuildContext context) {
     final pages = <Widget>[
-      MapTab(here: here, reps: reps, mc: mc, onLocate: relocate, onRefresh: refresh, onReport: report),
-      RouteTab(here: here, reps: reps),
-      AlertsTab(here: here, reps: reps, onRefresh: refresh, onReport: report),
-      ProfileTab(
-          pseudo: pseudo,
-          onSave: (v) async {
-            await (await sp).setString('pseudo', v);
-            setState(() => pseudo = v);
-          }),
+      MapTab(here: here, located: pos != null, reps: reps, mc: mc, onLocate: relocate, onRefresh: refresh, onReport: report, onRoute: route),
+      RouteTab(here: here, onRoute: route),
+      AlertsTab(here: here, reps: reps, onRefresh: refresh, onReport: report, onRoute: route),
+      ProfileTab(pseudo: pseudo, onSave: (v) async {
+        await (await sp).setString('pseudo', v);
+        setState(() => pseudo = v);
+      }),
     ];
     return Scaffold(
       body: pages[tab],
@@ -280,37 +424,29 @@ class _ShellState extends State<Shell> {
 
 class MapTab extends StatelessWidget {
   final LatLng here;
+  final bool located;
   final List<Rep> reps;
   final MapController mc;
   final VoidCallback onLocate, onRefresh, onReport;
-  const MapTab({super.key, required this.here, required this.reps, required this.mc, required this.onLocate, required this.onRefresh, required this.onReport});
+  final Future<void> Function(Place) onRoute;
+  const MapTab({super.key, required this.here, required this.located, required this.reps, required this.mc, required this.onLocate, required this.onRefresh, required this.onReport, required this.onRoute});
 
   @override
   Widget build(BuildContext context) {
     final near = nearest(here, reps);
+    final hots = located ? hotsNear(here, reps, 10000) : <Cl>[];
     return Stack(children: [
-      trafficMap(here, mc: mc, markers: [
-        pin(here, Icons.my_location, Colors.blue),
+      trafficMap(here, mc: mc, zoom: located ? 14 : 3, circles: hotCircles(reps), markers: [
+        if (located) pin(here, Icons.my_location, Colors.blue),
         ...reps.map((r) => pin(r.p, Icons.warning_rounded, sevColor(r.sev))),
       ]),
       SafeArea(
           child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(children: [
-          TextField(
-            textInputAction: TextInputAction.search,
-            decoration: InputDecoration(
-              hintText: 'Où allez-vous ?',
-              filled: true,
-              fillColor: Colors.white,
-              prefixIcon: const Icon(Icons.search),
-              border: OutlineInputBorder(borderRadius: BorderRadius.circular(16), borderSide: BorderSide.none),
-            ),
-            onSubmitted: (v) {
-              if (v.trim().isNotEmpty) go(context, RouteScreen(v.trim(), here, reps));
-            },
-          ),
-          const SizedBox(height: 12),
+          PlaceField(bias: here, hint: 'Où allez-vous ?', onPick: onRoute),
+          const SizedBox(height: 8),
+          if (hots.isNotEmpty) redBanner(hotText(here, hots.first)),
           Align(
               alignment: Alignment.centerRight,
               child: Column(children: [
@@ -324,8 +460,8 @@ class MapTab extends StatelessWidget {
           alignment: Alignment.bottomCenter,
           child: sheet([
             const Text('Bouchons signalés près de vous', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-            if (near.isEmpty)
-              const Padding(padding: EdgeInsets.symmetric(vertical: 12), child: Text('Aucun signalement récent. Soyez le premier à en faire un.')),
+            if (!located) const Padding(padding: EdgeInsets.symmetric(vertical: 12), child: Text('Activez la localisation du téléphone, puis touchez le bouton de position.')),
+            if (located && near.isEmpty) const Padding(padding: EdgeInsets.symmetric(vertical: 12), child: Text('Aucun signalement récent autour de vous. Soyez le premier à en faire un.')),
             ...near.take(2).map((r) => repTile(here, r)),
             const SizedBox(height: 8),
             bigButton('Signaler un bouchon', onReport),
@@ -336,16 +472,14 @@ class MapTab extends StatelessWidget {
 
 class RouteTab extends StatefulWidget {
   final LatLng here;
-  final List<Rep> reps;
-  const RouteTab({super.key, required this.here, required this.reps});
+  final Future<void> Function(Place) onRoute;
+  const RouteTab({super.key, required this.here, required this.onRoute});
   @override
   State<RouteTab> createState() => _RouteTabState();
 }
 
 class _RouteTabState extends State<RouteTab> {
-  final c = TextEditingController();
-  List<String> recents = [];
-
+  List<Place> recents = [];
   @override
   void initState() {
     super.initState();
@@ -353,69 +487,93 @@ class _RouteTabState extends State<RouteTab> {
   }
 
   Future<void> load() async {
-    final r = (await sp).getStringList('recents') ?? [];
-    if (mounted) setState(() => recents = r);
+    final out = <Place>[];
+    for (final s in (await sp).getStringList('recents') ?? <String>[]) {
+      final a = s.split('|');
+      if (a.length == 3) out.add(Place(a[0], LatLng(double.parse(a[1]), double.parse(a[2]))));
+    }
+    if (mounted) setState(() => recents = out);
   }
 
-  Future<void> open(String d) async {
-    if (d.trim().isEmpty) return;
-    await go(context, RouteScreen(d.trim(), widget.here, widget.reps));
+  Future<void> open(Place p) async {
+    await widget.onRoute(p);
     load();
   }
 
   @override
   Widget build(BuildContext context) => SafeArea(
-        child: ListView(padding: const EdgeInsets.all(20), children: [
-          const Text('Où allez-vous ?', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
-          const SizedBox(height: 16),
-          TextField(
-            controller: c,
-            textInputAction: TextInputAction.search,
-            onSubmitted: open,
-            decoration: InputDecoration(
-              hintText: 'Quartier, avenue, lieu',
-              prefixIcon: const Icon(Icons.flag_outlined),
-              suffixIcon: IconButton(icon: const Icon(Icons.arrow_forward), onPressed: () => open(c.text)),
-              border: OutlineInputBorder(borderRadius: BorderRadius.circular(16)),
-            ),
-          ),
-          const SizedBox(height: 24),
-          const Text('Lieux fréquents', style: TextStyle(fontWeight: FontWeight.bold)),
-          const SizedBox(height: 8),
-          Wrap(spacing: 8, runSpacing: 8, children: places.map((p) => ActionChip(label: Text(p), onPressed: () => open(p))).toList()),
-          if (recents.isNotEmpty) ...[
-            const SizedBox(height: 24),
-            const Text('Récents', style: TextStyle(fontWeight: FontWeight.bold)),
-            ...recents.map((r) => ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.history), title: Text(r), onTap: () => open(r))),
-          ],
-        ]),
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('Où allez-vous ?', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
+            const Text('Tapez un lieu dans n’importe quel pays. Nzela choisit l’itinéraire en tenant compte des alertes.'),
+            const SizedBox(height: 16),
+            Material(elevation: 2, borderRadius: BorderRadius.circular(16), child: PlaceField(bias: widget.here, hint: 'Quartier, avenue, ville, lieu', onPick: open)),
+            if (recents.isNotEmpty) ...[
+              const SizedBox(height: 24),
+              const Text('Récents', style: TextStyle(fontWeight: FontWeight.bold)),
+              Expanded(child: ListView(children: recents.map((r) => ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.history), title: Text(r.name), onTap: () => open(r))).toList())),
+            ],
+          ]),
+        ),
       );
 }
 
-class AlertsTab extends StatelessWidget {
+class AlertsTab extends StatefulWidget {
   final LatLng here;
   final List<Rep> reps;
   final Future<void> Function() onRefresh;
   final VoidCallback onReport;
-  const AlertsTab({super.key, required this.here, required this.reps, required this.onRefresh, required this.onReport});
+  final Future<void> Function(Place) onRoute;
+  const AlertsTab({super.key, required this.here, required this.reps, required this.onRefresh, required this.onReport, required this.onRoute});
+  @override
+  State<AlertsTab> createState() => _AlertsTabState();
+}
+
+class _AlertsTabState extends State<AlertsTab> {
+  Place? sel;
+  List<Rep>? placeReps;
+
+  Future<void> pick(Place p) async {
+    setState(() {
+      sel = p;
+      placeReps = null;
+    });
+    final r = await loadReports([p.p]);
+    if (mounted) setState(() => placeReps = r.where((x) => meters(p.p, x.p) < 1500).toList());
+  }
 
   @override
   Widget build(BuildContext context) {
-    final l = [...reps]..sort((a, b) => b.t.compareTo(a.t));
+    final s = sel;
+    final List<Rep> l = s == null ? ([...widget.reps]..sort((a, b) => b.t.compareTo(a.t))) : (placeReps ?? []);
+    final ref = s?.p ?? widget.here;
+    final hots = hotsNear(ref, l, 2000);
     return SafeArea(
-      child: Column(children: [
-        const Padding(
-            padding: EdgeInsets.fromLTRB(20, 20, 20, 8),
-            child: Align(alignment: Alignment.centerLeft, child: Text('Alertes en cours', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)))),
-        Expanded(
-            child: RefreshIndicator(
-                onRefresh: onRefresh,
-                child: ListView(padding: const EdgeInsets.symmetric(horizontal: 12), children: [
-                  if (l.isEmpty) const Padding(padding: EdgeInsets.all(24), child: Text('Aucune alerte dans les 2 dernières heures. Tirez vers le bas pour actualiser.')),
-                  ...l.map((r) => repTile(here, r)),
-                ]))),
-        Padding(padding: const EdgeInsets.all(16), child: bigButton('Signaler un bouchon', onReport)),
-      ]),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('Alertes', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 8),
+          Material(elevation: 2, borderRadius: BorderRadius.circular(16), child: PlaceField(bias: widget.here, hint: 'Voir les alertes d’un lieu', onPick: pick)),
+          const SizedBox(height: 12),
+          if (s != null) Row(children: [
+            Expanded(child: Text(s.name, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16))),
+            TextButton(onPressed: () => setState(() => sel = null), child: const Text('Autour de moi')),
+          ]),
+          ...hots.map((c) => redBanner(hotText(ref, c))),
+          Expanded(
+              child: RefreshIndicator(
+                  onRefresh: widget.onRefresh,
+                  child: ListView(children: [
+                    if (s != null && placeReps == null) const Padding(padding: EdgeInsets.all(24), child: Center(child: CircularProgressIndicator())),
+                    if (l.isEmpty && (s == null || placeReps != null)) const Padding(padding: EdgeInsets.all(16), child: Text('Aucune alerte dans les 2 dernières heures.')),
+                    ...l.map((r) => repTile(ref, r)),
+                  ]))),
+          if (s != null) Padding(padding: const EdgeInsets.only(top: 8), child: bigButton('Itinéraire vers ce lieu', () => widget.onRoute(s), dark: true)),
+          Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: bigButton('Signaler un bouchon', widget.onReport)),
+        ]),
+      ),
     );
   }
 }
@@ -430,7 +588,6 @@ class ProfileTab extends StatefulWidget {
 
 class _ProfileTabState extends State<ProfileTab> {
   late final c = TextEditingController(text: widget.pseudo);
-
   @override
   void didUpdateWidget(ProfileTab old) {
     super.didUpdateWidget(old);
@@ -452,8 +609,35 @@ class _ProfileTabState extends State<ProfileTab> {
             await widget.onSave(c.text.trim());
             m.showSnackBar(const SnackBar(content: Text('Profil enregistré')));
           }, dark: true),
+          const SizedBox(height: 12),
+          const Text('Votre pseudo apparaît sur vos signalements.'),
+          const SizedBox(height: 16),
+          ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.info_outline), title: const Text('À propos de l’application'), trailing: const Icon(Icons.chevron_right), onTap: () => go(context, const AboutScreen())),
+        ]),
+      );
+}
+
+class AboutScreen extends StatelessWidget {
+  const AboutScreen({super.key});
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('À propos')),
+        body: ListView(padding: const EdgeInsets.all(24), children: [
+          const Center(child: CircleAvatar(radius: 70, backgroundImage: AssetImage('assets/md_david.jpg'))),
+          const SizedBox(height: 16),
+          const Center(child: Text('MD David', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800))),
+          const SizedBox(height: 4),
+          const Center(child: Text('Stratège en Solution Digitale\nData Scientist, Développeur', textAlign: TextAlign.center, style: TextStyle(fontSize: 16))),
           const SizedBox(height: 28),
-          const Text('Votre pseudo apparaît sur vos signalements.\n\nCartes : OpenStreetMap. Itinéraires : OSRM. Les bouchons affichés sont ceux signalés par les utilisateurs pendant les 2 dernières heures.\n\nVersion 1.2.0'),
+          const Text('Nzela', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 8),
+          const Text('Nzela (« route » en lingala) aide à éviter les embouteillages, partout dans le monde.\n\n'
+              '• Carte avec les bouchons signalés par les usagers.\n'
+              '• Alerte rouge quand plusieurs personnes signalent le même lieu.\n'
+              '• Alertes de n’importe quel lieu, avec suggestions.\n'
+              '• Meilleur itinéraire selon les alertes, avec navigation dans l’application.\n'
+              '• Conseil du moyen de transport le plus rapide selon votre pays : taxi, bus, moto, métro ou marche.\n\n'
+              'Application créée par MD David.\nVersion 1.3.0\nCartes : OpenStreetMap. Itinéraires : OSRM. Recherche de lieux : Photon.'),
         ]),
       );
 }
@@ -468,11 +652,7 @@ class ReportScreen extends StatefulWidget {
 
 class _ReportState extends State<ReportScreen> {
   String type = 'Bouchon', sev = 'Lent';
-  Widget chips(List<String> l, String cur, void Function(String) f) => Wrap(
-      spacing: 8,
-      runSpacing: 8,
-      children: l.map((t) => ChoiceChip(label: Text(t), selected: cur == t, onSelected: (_) => f(t))).toList());
-
+  Widget chips(List<String> l, String cur, void Function(String) f) => Wrap(spacing: 8, runSpacing: 8, children: l.map((t) => ChoiceChip(label: Text(t), selected: cur == t, onSelected: (_) => f(t))).toList());
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(title: const Text('Que se passe-t-il ?')),
@@ -498,7 +678,7 @@ class _ReportState extends State<ReportScreen> {
 }
 
 class RouteScreen extends StatefulWidget {
-  final String dest;
+  final Place dest;
   final LatLng from;
   final List<Rep> reps;
   const RouteScreen(this.dest, this.from, this.reps, {super.key});
@@ -508,10 +688,10 @@ class RouteScreen extends StatefulWidget {
 
 class _RouteState extends State<RouteScreen> {
   List<Opt>? opts;
-  LatLng? to;
+  List<Rep> all = [];
+  String cc = '';
   String? err;
   int sel = 0;
-
   @override
   void initState() {
     super.initState();
@@ -520,24 +700,23 @@ class _RouteState extends State<RouteScreen> {
 
   Future<void> load() async {
     try {
-      final d = await geocode(widget.dest);
-      if (d == null) {
-        if (mounted) setState(() => err = 'Lieu introuvable. Essayez un autre nom.');
-        return;
-      }
-      final o = await routes(widget.from, d, widget.reps);
+      final d = widget.dest;
+      final seen = <String>{};
+      all = [...widget.reps, ...await loadReports([d.p])].where((r) => seen.add('${r.p.latitude},${r.p.longitude},${r.t}')).toList();
+      final o = await routes(widget.from, d.p, all);
+      final c = await country(widget.from);
       final s = await sp;
-      final l = List<String>.from(s.getStringList('recents') ?? [])..remove(widget.dest);
-      l.insert(0, widget.dest);
+      final l = List<String>.from(s.getStringList('recents') ?? [])..removeWhere((x) => x.startsWith('${d.name}|'));
+      l.insert(0, '${d.name}|${d.p.latitude}|${d.p.longitude}');
       await s.setStringList('recents', l.take(6).toList());
       if (mounted) {
         setState(() {
-          to = d;
           opts = o;
+          cc = c;
         });
       }
     } catch (_) {
-      if (mounted) setState(() => err = 'Connexion impossible. Vérifiez internet.');
+      if (mounted) setState(() => err = 'Itinéraire impossible (distance trop grande, mer, ou pas de connexion).');
     }
   }
 
@@ -550,36 +729,104 @@ class _RouteState extends State<RouteScreen> {
       body = const Center(child: CircularProgressIndicator());
     } else {
       final o = opts!;
+      final ms = modes(cc, o[sel]);
       body = Column(children: [
         Expanded(
-            child: trafficMap(widget.from, markers: [
+            child: trafficMap(widget.from, circles: hotCircles(all), markers: [
           pin(widget.from, Icons.my_location, Colors.blue),
-          pin(to!, Icons.flag, navy),
-          ...widget.reps.map((r) => pin(r.p, Icons.warning_rounded, sevColor(r.sev))),
+          pin(widget.dest.p, Icons.flag, navy),
+          ...all.map((r) => pin(r.p, Icons.warning_rounded, sevColor(r.sev))),
         ], lines: [
-          for (var i = 0; i < o.length; i++)
-            if (i != sel) Polyline(points: o[i].pts, color: Colors.grey, strokeWidth: 4),
+          for (var i = 0; i < o.length; i++) if (i != sel) Polyline(points: o[i].pts, color: Colors.grey, strokeWidth: 4),
           Polyline(points: o[sel].pts, color: Colors.blue, strokeWidth: 7),
         ])),
         sheet([
           for (var i = 0; i < o.length; i++)
-            jam(
-                i == 0 ? grn : (o[i].pen > 0 ? red : org),
-                i == 0 ? 'Recommandé' : 'Alternative $i',
-                '${o[i].km.toStringAsFixed(1)} km, ${o[i].pen > 0 ? '+${o[i].pen} min de bouchons signalés' : 'aucun bouchon signalé'}',
-                '${o[i].total.round()} min',
-                tap: () => setState(() => sel = i),
-                sel: sel == i),
+            jam(i == 0 ? grn : (o[i].pen > 0 ? red : org), i == 0 ? 'Recommandé' : 'Alternative $i',
+                '${o[i].km.toStringAsFixed(1)} km, ${o[i].pen > 0 ? '+${o[i].pen} min d’alertes sur le trajet' : 'aucune alerte sur le trajet'}', '${o[i].total.round()} min',
+                tap: () => setState(() => sel = i), sel: sel == i),
           const SizedBox(height: 8),
-          bigButton('Naviguer avec Google Maps', () {
-            final f = widget.from, t = to!;
-            launchUrl(
-                Uri.parse('https://www.google.com/maps/dir/?api=1&origin=${f.latitude},${f.longitude}&destination=${t.latitude},${t.longitude}&travelmode=driving'),
-                mode: LaunchMode.externalApplication);
-          }, dark: true),
+          const Text('Moyen le plus rapide (estimation)', style: TextStyle(fontWeight: FontWeight.bold)),
+          for (var i = 0; i < ms.length && i < 3; i++) jam(i == 0 ? grn : org, ms[i].name, ms[i].note, '${ms[i].min} min'),
+          const SizedBox(height: 8),
+          bigButton('Démarrer la navigation', () => go(context, NavScreen(o[sel], widget.dest)), dark: true),
         ]),
       ]);
     }
-    return Scaffold(appBar: AppBar(title: Text('Vers ${widget.dest}')), body: body);
+    return Scaffold(appBar: AppBar(title: Text('Vers ${widget.dest.name}', overflow: TextOverflow.ellipsis)), body: body);
+  }
+}
+
+class NavScreen extends StatefulWidget {
+  final Opt o;
+  final Place dest;
+  const NavScreen(this.o, this.dest, {super.key});
+  @override
+  State<NavScreen> createState() => _NavState();
+}
+
+class _NavState extends State<NavScreen> {
+  final mc = MapController();
+  StreamSubscription<Position>? sub;
+  LatLng? me;
+  int i = 0;
+  bool done = false;
+
+  @override
+  void initState() {
+    super.initState();
+    sub = Geolocator.getPositionStream(locationSettings: const LocationSettings(accuracy: LocationAccuracy.high, distanceFilter: 10)).listen(onPos, onError: (_) {});
+  }
+
+  void onPos(Position p) {
+    final q = LatLng(p.latitude, p.longitude);
+    final st = widget.o.steps;
+    var k = i;
+    while (k < st.length - 1 && meters(q, st[k + 1].p) < 35) {
+      k++;
+    }
+    setState(() {
+      me = q;
+      i = k;
+      done = meters(q, widget.dest.p) < 40;
+    });
+    try {
+      mc.move(q, 17);
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    sub?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final o = widget.o, st = o.steps;
+    final start = me ?? o.pts.first;
+    final nx = i + 1 < st.length ? st[i + 1] : null;
+    final rest = st.skip(i + 1).fold<double>(0, (a, s) => a + s.dist) + (nx == null || me == null ? 0 : meters(me!, nx.p));
+    final text = done || nx == null ? 'Vous êtes arrivé' : 'Dans ${meters(start, nx.p).round()} m : ${nx.text}';
+    return Scaffold(
+      body: Stack(children: [
+        trafficMap(start, mc: mc, zoom: 16, markers: [pin(start, Icons.navigation, Colors.blue), pin(widget.dest.p, Icons.flag, navy)], lines: [Polyline(points: o.pts, color: Colors.blue, strokeWidth: 7)]),
+        SafeArea(
+            child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(color: done ? grn : navy, borderRadius: BorderRadius.circular(16)),
+                    child: Text(text, style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w800))))),
+        Align(
+            alignment: Alignment.bottomCenter,
+            child: sheet([
+              Text('Reste ${(rest / 1000).toStringAsFixed(1)} km, environ ${(rest / 1000 * o.total / o.km).round()} min', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 12),
+              bigButton(done ? 'Terminer' : 'Arrêter la navigation', () => Navigator.pop(context), dark: true),
+            ])),
+      ]),
+    );
   }
 }
