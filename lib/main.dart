@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'config.dart';
 
 const navy = Color(0xFF14213D), yel = Color(0xFFFFC627);
@@ -13,9 +16,9 @@ const dm = Distance();
 
 class Rep {
   final LatLng p;
-  final String type, sev;
+  final String type, sev, by;
   final DateTime t;
-  Rep(this.p, this.type, this.sev, this.t);
+  Rep(this.p, this.type, this.sev, this.t, [this.by = '']);
 }
 
 class Opt {
@@ -62,7 +65,8 @@ Future<List<Rep>> loadReports() async {
                   (f['lng']['doubleValue'] as num).toDouble()),
               f['type']['stringValue'],
               f['sev']['stringValue'],
-              DateTime.parse(f['t']['stringValue']));
+              DateTime.parse(f['t']['stringValue']),
+              f['by']?['stringValue'] ?? '');
         })
         .where((x) => x.t.isAfter(cut))
         .toList();
@@ -85,6 +89,7 @@ Future<bool> sendReport(Rep r) async {
             'lng': {'doubleValue': r.p.longitude},
             'type': {'stringValue': r.type},
             'sev': {'stringValue': r.sev},
+            'by': {'stringValue': r.by},
             't': {'stringValue': r.t.toUtc().toIso8601String()},
           }
         }));
@@ -123,6 +128,9 @@ Future<List<Opt>> routes(LatLng a, LatLng b, List<Rep> reps) async {
   return out;
 }
 
+Future<SharedPreferences> get sp => SharedPreferences.getInstance();
+const places = ['Gombe', 'Gare centrale', 'Limete', 'Ngaliema', 'Aéroport de N’djili', 'Marché central', 'UPN', 'Université de Kinshasa', 'Matete', 'Lemba'];
+
 void main() => runApp(const NzelaApp());
 
 class NzelaApp extends StatelessWidget {
@@ -131,43 +139,31 @@ class NzelaApp extends StatelessWidget {
   Widget build(BuildContext context) => MaterialApp(
         title: 'Nzela',
         debugShowCheckedModeBanner: false,
-        theme: ThemeData(
-            useMaterial3: true,
-            colorScheme: ColorScheme.fromSeed(seedColor: navy, primary: navy)),
-        home: const Home(),
+        theme: ThemeData(useMaterial3: true, colorScheme: ColorScheme.fromSeed(seedColor: navy, primary: navy)),
+        home: const Shell(),
       );
 }
 
-Widget trafficMap(LatLng c,
-        {List<Marker> markers = const [], List<Polyline> lines = const []}) =>
+Widget trafficMap(LatLng c, {MapController? mc, List<Marker> markers = const [], List<Polyline> lines = const []}) =>
     FlutterMap(
-      key: ValueKey(c),
+      mapController: mc,
       options: MapOptions(initialCenter: c, initialZoom: 14),
       children: [
-        TileLayer(
-            urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-            userAgentPackageName: 'com.nzela.app'),
+        TileLayer(urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', userAgentPackageName: 'com.nzela.app'),
         PolylineLayer(polylines: lines),
         MarkerLayer(markers: markers),
       ],
     );
 
-Marker pin(LatLng p, IconData i, Color c) =>
-    Marker(point: p, width: 32, height: 32, child: Icon(i, color: c, size: 30));
+Marker pin(LatLng p, IconData i, Color c) => Marker(point: p, width: 32, height: 32, child: Icon(i, color: c, size: 30));
 
-Widget jam(Color c, String a, String b, String t,
-        {VoidCallback? tap, bool sel = false}) =>
-    ListTile(
+Widget jam(Color c, String a, String b, String t, {VoidCallback? tap, bool sel = false}) => ListTile(
       dense: true,
       contentPadding: const EdgeInsets.symmetric(horizontal: 8),
       tileColor: sel ? const Color(0xFFEAF0FA) : null,
       onTap: tap,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      leading: Container(
-          width: 8,
-          height: 40,
-          decoration:
-              BoxDecoration(color: c, borderRadius: BorderRadius.circular(4))),
+      leading: Container(width: 8, height: 40, decoration: BoxDecoration(color: c, borderRadius: BorderRadius.circular(4))),
       title: Text(a, style: const TextStyle(fontWeight: FontWeight.bold)),
       subtitle: Text(b),
       trailing: Text(t, style: TextStyle(color: c, fontWeight: FontWeight.bold)),
@@ -185,38 +181,60 @@ Widget bigButton(String t, VoidCallback f, {bool dark = false}) => FilledButton(
 
 Widget sheet(List<Widget> kids) => Container(
       padding: const EdgeInsets.all(20),
-      decoration: const BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
-      child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: kids),
+      decoration: const BoxDecoration(color: Colors.white, borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
+      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: kids),
     );
 
-Future<T?> go<T>(BuildContext c, Widget w) =>
-    Navigator.push<T>(c, MaterialPageRoute(builder: (_) => w));
+Future<T?> go<T>(BuildContext c, Widget w) => Navigator.push<T>(c, MaterialPageRoute(builder: (_) => w));
 
-class Home extends StatefulWidget {
-  const Home({super.key});
-  @override
-  State<Home> createState() => _HomeState();
+List<Rep> nearest(LatLng h, List<Rep> r) => [...r]..sort((a, b) => dm.as(LengthUnit.Meter, h, a.p).compareTo(dm.as(LengthUnit.Meter, h, b.p)));
+
+Widget repTile(LatLng h, Rep r) {
+  final km = dm.as(LengthUnit.Meter, h, r.p) / 1000;
+  final m = DateTime.now().difference(r.t).inMinutes;
+  return jam(sevColor(r.sev), r.type, 'à ${km.toStringAsFixed(1)} km, ${r.sev}${r.by.isEmpty ? '' : ', par ${r.by}'}', 'il y a $m min');
 }
 
-class _HomeState extends State<Home> {
+class Shell extends StatefulWidget {
+  const Shell({super.key});
+  @override
+  State<Shell> createState() => _ShellState();
+}
+
+class _ShellState extends State<Shell> {
+  int tab = 0;
   LatLng? pos;
   List<Rep> reps = [];
+  String pseudo = '';
+  Timer? timer;
+  final mc = MapController();
 
   @override
   void initState() {
     super.initState();
     init();
+    timer = Timer.periodic(const Duration(seconds: 60), (_) => refresh());
+  }
+
+  @override
+  void dispose() {
+    timer?.cancel();
+    super.dispose();
   }
 
   Future<void> init() async {
-    final p = await locate();
-    if (mounted) setState(() => pos = p);
+    pseudo = (await sp).getString('pseudo') ?? '';
+    await relocate();
     await refresh();
+  }
+
+  Future<void> relocate() async {
+    final p = await locate();
+    if (!mounted) return;
+    setState(() => pos = p);
+    try {
+      mc.move(p, 15);
+    } catch (_) {}
   }
 
   Future<void> refresh() async {
@@ -224,63 +242,226 @@ class _HomeState extends State<Home> {
     if (mounted) setState(() => reps = r);
   }
 
+  LatLng get here => pos ?? center;
+
+  Future<void> report() async {
+    final ok = await go<bool>(context, ReportScreen(here, pseudo));
+    if (ok == true) refresh();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final here = pos ?? center;
-    final near = [...reps]
-      ..sort((a, b) => dm.as(LengthUnit.Meter, here, a.p)
-          .compareTo(dm.as(LengthUnit.Meter, here, b.p)));
+    final pages = <Widget>[
+      MapTab(here: here, reps: reps, mc: mc, onLocate: relocate, onRefresh: refresh, onReport: report),
+      RouteTab(here: here, reps: reps),
+      AlertsTab(here: here, reps: reps, onRefresh: refresh, onReport: report),
+      ProfileTab(
+          pseudo: pseudo,
+          onSave: (v) async {
+            await (await sp).setString('pseudo', v);
+            setState(() => pseudo = v);
+          }),
+    ];
     return Scaffold(
-      body: Stack(children: [
-        trafficMap(here, markers: [
-          pin(here, Icons.my_location, Colors.blue),
-          ...reps.map((r) => pin(r.p, Icons.warning_rounded, sevColor(r.sev))),
-        ]),
-        SafeArea(
-            child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: TextField(
+      body: pages[tab],
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: tab,
+        onDestinationSelected: (i) => setState(() => tab = i),
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.map_outlined), label: 'Carte'),
+          NavigationDestination(icon: Icon(Icons.alt_route), label: 'Itinéraire'),
+          NavigationDestination(icon: Icon(Icons.warning_amber), label: 'Alertes'),
+          NavigationDestination(icon: Icon(Icons.person_outline), label: 'Profil'),
+        ],
+      ),
+    );
+  }
+}
+
+class MapTab extends StatelessWidget {
+  final LatLng here;
+  final List<Rep> reps;
+  final MapController mc;
+  final VoidCallback onLocate, onRefresh, onReport;
+  const MapTab({super.key, required this.here, required this.reps, required this.mc, required this.onLocate, required this.onRefresh, required this.onReport});
+
+  @override
+  Widget build(BuildContext context) {
+    final near = nearest(here, reps);
+    return Stack(children: [
+      trafficMap(here, mc: mc, markers: [
+        pin(here, Icons.my_location, Colors.blue),
+        ...reps.map((r) => pin(r.p, Icons.warning_rounded, sevColor(r.sev))),
+      ]),
+      SafeArea(
+          child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(children: [
+          TextField(
+            textInputAction: TextInputAction.search,
             decoration: InputDecoration(
               hintText: 'Où allez-vous ?',
               filled: true,
               fillColor: Colors.white,
               prefixIcon: const Icon(Icons.search),
-              border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  borderSide: BorderSide.none),
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(16), borderSide: BorderSide.none),
             ),
-            onSubmitted: (v) => go(context, RouteScreen(v, here, reps)),
+            onSubmitted: (v) {
+              if (v.trim().isNotEmpty) go(context, RouteScreen(v.trim(), here, reps));
+            },
           ),
-        )),
-        Align(
-            alignment: Alignment.bottomCenter,
-            child: sheet([
-              const Text('Bouchons signalés près de vous',
-                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-              if (near.isEmpty)
-                const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 12),
-                    child: Text('Aucun signalement récent. Soyez le premier à en faire un.')),
-              ...near.take(3).map((r) {
-                final km = dm.as(LengthUnit.Meter, here, r.p) / 1000;
-                final m = DateTime.now().difference(r.t).inMinutes;
-                return jam(sevColor(r.sev), r.type,
-                    'à ${km.toStringAsFixed(1)} km, ${r.sev}', 'il y a $m min');
-              }),
-              const SizedBox(height: 8),
-              bigButton('Signaler un bouchon', () async {
-                final ok = await go<bool>(context, ReportScreen(here));
-                if (ok == true) refresh();
-              }),
-            ])),
+          const SizedBox(height: 12),
+          Align(
+              alignment: Alignment.centerRight,
+              child: Column(children: [
+                FloatingActionButton.small(heroTag: 'loc', onPressed: onLocate, child: const Icon(Icons.my_location)),
+                const SizedBox(height: 8),
+                FloatingActionButton.small(heroTag: 'ref', onPressed: onRefresh, child: const Icon(Icons.refresh)),
+              ])),
+        ]),
+      )),
+      Align(
+          alignment: Alignment.bottomCenter,
+          child: sheet([
+            const Text('Bouchons signalés près de vous', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+            if (near.isEmpty)
+              const Padding(padding: EdgeInsets.symmetric(vertical: 12), child: Text('Aucun signalement récent. Soyez le premier à en faire un.')),
+            ...near.take(2).map((r) => repTile(here, r)),
+            const SizedBox(height: 8),
+            bigButton('Signaler un bouchon', onReport),
+          ])),
+    ]);
+  }
+}
+
+class RouteTab extends StatefulWidget {
+  final LatLng here;
+  final List<Rep> reps;
+  const RouteTab({super.key, required this.here, required this.reps});
+  @override
+  State<RouteTab> createState() => _RouteTabState();
+}
+
+class _RouteTabState extends State<RouteTab> {
+  final c = TextEditingController();
+  List<String> recents = [];
+
+  @override
+  void initState() {
+    super.initState();
+    load();
+  }
+
+  Future<void> load() async {
+    final r = (await sp).getStringList('recents') ?? [];
+    if (mounted) setState(() => recents = r);
+  }
+
+  Future<void> open(String d) async {
+    if (d.trim().isEmpty) return;
+    await go(context, RouteScreen(d.trim(), widget.here, widget.reps));
+    load();
+  }
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+        child: ListView(padding: const EdgeInsets.all(20), children: [
+          const Text('Où allez-vous ?', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 16),
+          TextField(
+            controller: c,
+            textInputAction: TextInputAction.search,
+            onSubmitted: open,
+            decoration: InputDecoration(
+              hintText: 'Quartier, avenue, lieu',
+              prefixIcon: const Icon(Icons.flag_outlined),
+              suffixIcon: IconButton(icon: const Icon(Icons.arrow_forward), onPressed: () => open(c.text)),
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(16)),
+            ),
+          ),
+          const SizedBox(height: 24),
+          const Text('Lieux fréquents', style: TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 8),
+          Wrap(spacing: 8, runSpacing: 8, children: places.map((p) => ActionChip(label: Text(p), onPressed: () => open(p))).toList()),
+          if (recents.isNotEmpty) ...[
+            const SizedBox(height: 24),
+            const Text('Récents', style: TextStyle(fontWeight: FontWeight.bold)),
+            ...recents.map((r) => ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.history), title: Text(r), onTap: () => open(r))),
+          ],
+        ]),
+      );
+}
+
+class AlertsTab extends StatelessWidget {
+  final LatLng here;
+  final List<Rep> reps;
+  final Future<void> Function() onRefresh;
+  final VoidCallback onReport;
+  const AlertsTab({super.key, required this.here, required this.reps, required this.onRefresh, required this.onReport});
+
+  @override
+  Widget build(BuildContext context) {
+    final l = [...reps]..sort((a, b) => b.t.compareTo(a.t));
+    return SafeArea(
+      child: Column(children: [
+        const Padding(
+            padding: EdgeInsets.fromLTRB(20, 20, 20, 8),
+            child: Align(alignment: Alignment.centerLeft, child: Text('Alertes en cours', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)))),
+        Expanded(
+            child: RefreshIndicator(
+                onRefresh: onRefresh,
+                child: ListView(padding: const EdgeInsets.symmetric(horizontal: 12), children: [
+                  if (l.isEmpty) const Padding(padding: EdgeInsets.all(24), child: Text('Aucune alerte dans les 2 dernières heures. Tirez vers le bas pour actualiser.')),
+                  ...l.map((r) => repTile(here, r)),
+                ]))),
+        Padding(padding: const EdgeInsets.all(16), child: bigButton('Signaler un bouchon', onReport)),
       ]),
     );
   }
 }
 
+class ProfileTab extends StatefulWidget {
+  final String pseudo;
+  final Future<void> Function(String) onSave;
+  const ProfileTab({super.key, required this.pseudo, required this.onSave});
+  @override
+  State<ProfileTab> createState() => _ProfileTabState();
+}
+
+class _ProfileTabState extends State<ProfileTab> {
+  late final c = TextEditingController(text: widget.pseudo);
+
+  @override
+  void didUpdateWidget(ProfileTab old) {
+    super.didUpdateWidget(old);
+    if (c.text.isEmpty) c.text = widget.pseudo;
+  }
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+        child: ListView(padding: const EdgeInsets.all(24), children: [
+          Center(child: ClipRRect(borderRadius: BorderRadius.circular(24), child: Image.asset('assets/icon.png', width: 96, height: 96))),
+          const SizedBox(height: 12),
+          const Center(child: Text('Nzela', style: TextStyle(fontSize: 32, fontWeight: FontWeight.w800))),
+          const Center(child: Text('La route avant de partir.')),
+          const SizedBox(height: 28),
+          TextField(controller: c, decoration: InputDecoration(labelText: 'Votre pseudo', border: OutlineInputBorder(borderRadius: BorderRadius.circular(16)))),
+          const SizedBox(height: 12),
+          bigButton('Enregistrer', () async {
+            final m = ScaffoldMessenger.of(context);
+            await widget.onSave(c.text.trim());
+            m.showSnackBar(const SnackBar(content: Text('Profil enregistré')));
+          }, dark: true),
+          const SizedBox(height: 28),
+          const Text('Votre pseudo apparaît sur vos signalements.\n\nCartes : OpenStreetMap. Itinéraires : OSRM. Les bouchons affichés sont ceux signalés par les utilisateurs pendant les 2 dernières heures.\n\nVersion 1.2.0'),
+        ]),
+      );
+}
+
 class ReportScreen extends StatefulWidget {
   final LatLng pos;
-  const ReportScreen(this.pos, {super.key});
+  final String by;
+  const ReportScreen(this.pos, this.by, {super.key});
   @override
   State<ReportScreen> createState() => _ReportState();
 }
@@ -290,10 +471,7 @@ class _ReportState extends State<ReportScreen> {
   Widget chips(List<String> l, String cur, void Function(String) f) => Wrap(
       spacing: 8,
       runSpacing: 8,
-      children: l
-          .map((t) => ChoiceChip(
-              label: Text(t), selected: cur == t, onSelected: (_) => f(t)))
-          .toList());
+      children: l.map((t) => ChoiceChip(label: Text(t), selected: cur == t, onSelected: (_) => f(t))).toList());
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -301,10 +479,7 @@ class _ReportState extends State<ReportScreen> {
         body: Padding(
           padding: const EdgeInsets.all(20),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            chips(
-                ['Bouchon', 'Accident', 'Route inondée', 'Camion en panne', 'Travaux', 'Route fermée'],
-                type,
-                (t) => setState(() => type = t)),
+            chips(['Bouchon', 'Accident', 'Route inondée', 'Camion en panne', 'Travaux', 'Route fermée'], type, (t) => setState(() => type = t)),
             const SizedBox(height: 24),
             const Text('Gravité', style: TextStyle(fontWeight: FontWeight.bold)),
             const SizedBox(height: 8),
@@ -313,9 +488,8 @@ class _ReportState extends State<ReportScreen> {
             bigButton('Envoyer le signalement', () async {
               final m = ScaffoldMessenger.of(context);
               final nav = Navigator.of(context);
-              final ok = await sendReport(Rep(widget.pos, type, sev, DateTime.now().toUtc()));
-              m.showSnackBar(SnackBar(
-                  content: Text(ok ? 'Signalement envoyé : $type ($sev)' : 'Envoi impossible. Vérifiez internet.')));
+              final ok = await sendReport(Rep(widget.pos, type, sev, DateTime.now().toUtc(), widget.by));
+              m.showSnackBar(SnackBar(content: Text(ok ? 'Signalement envoyé : $type ($sev)' : 'Envoi impossible. Vérifiez internet.')));
               if (ok) nav.pop(true);
             }),
           ]),
@@ -352,10 +526,16 @@ class _RouteState extends State<RouteScreen> {
         return;
       }
       final o = await routes(widget.from, d, widget.reps);
-      if (mounted) setState(() {
-        to = d;
-        opts = o;
-      });
+      final s = await sp;
+      final l = List<String>.from(s.getStringList('recents') ?? [])..remove(widget.dest);
+      l.insert(0, widget.dest);
+      await s.setStringList('recents', l.take(6).toList());
+      if (mounted) {
+        setState(() {
+          to = d;
+          opts = o;
+        });
+      }
     } catch (_) {
       if (mounted) setState(() => err = 'Connexion impossible. Vérifiez internet.');
     }
@@ -375,6 +555,7 @@ class _RouteState extends State<RouteScreen> {
             child: trafficMap(widget.from, markers: [
           pin(widget.from, Icons.my_location, Colors.blue),
           pin(to!, Icons.flag, navy),
+          ...widget.reps.map((r) => pin(r.p, Icons.warning_rounded, sevColor(r.sev))),
         ], lines: [
           for (var i = 0; i < o.length; i++)
             if (i != sel) Polyline(points: o[i].pts, color: Colors.grey, strokeWidth: 4),
@@ -390,9 +571,11 @@ class _RouteState extends State<RouteScreen> {
                 tap: () => setState(() => sel = i),
                 sel: sel == i),
           const SizedBox(height: 8),
-          bigButton('Démarrer', () {
-            ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Guidage vocal : prochaine version')));
+          bigButton('Naviguer avec Google Maps', () {
+            final f = widget.from, t = to!;
+            launchUrl(
+                Uri.parse('https://www.google.com/maps/dir/?api=1&origin=${f.latitude},${f.longitude}&destination=${t.latitude},${t.longitude}&travelmode=driving'),
+                mode: LaunchMode.externalApplication);
           }, dark: true),
         ]),
       ]);
