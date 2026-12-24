@@ -548,7 +548,7 @@ class _RouteTabState extends State<RouteTab> {
           padding: const EdgeInsets.all(20),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             const Text('Où allez-vous ?', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
-            const Text('Tapez un lieu dans n’importe quel pays. Nzela choisit l’itinéraire en tenant compte des alertes.'),
+            const Text('Tapez un lieu, où que vous soyez. Nzela choisit l’itinéraire en tenant compte des alertes.'),
             const SizedBox(height: 16),
             Material(elevation: 2, borderRadius: BorderRadius.circular(16), child: PlaceField(bias: widget.here, hint: 'Quartier, avenue, ville, lieu', onPick: open)),
             if (recents.isNotEmpty) ...[
@@ -661,13 +661,12 @@ class _ProfileTabState extends State<ProfileTab> {
 
 class AboutScreen extends StatelessWidget {
   const AboutScreen({super.key});
-  static const skills = ['Stratège en Solution Digitale', 'Data Scientist', 'Développeur'];
   static const help = [
     'Voir les bouchons autour de vous, signalés par les autres usagers.',
     'Être alerté en rouge quand plusieurs personnes signalent le même endroit.',
     'Vérifier un lieu avant de partir : tapez son nom et consultez ses alertes.',
     'Obtenir le meilleur itinéraire, calculé en tenant compte des alertes de chaque trajet.',
-    'Choisir le moyen le plus rapide selon votre pays : taxi, bus, moto, métro ou marche.',
+    'Choisir le moyen le plus rapide selon l’endroit où vous êtes : taxi, bus, moto, métro ou marche.',
     'Être guidé dans l’application, sans la quitter.',
     'Signaler un bouchon, un accident ou une route inondée en quelques secondes.',
   ];
@@ -695,7 +694,7 @@ class AboutScreen extends StatelessWidget {
           const SizedBox(height: 10),
           ...help.map((t) => bullet(Icons.check_circle, grn, t)),
           const SizedBox(height: 6),
-          const Text('Plus il y a d’usagers qui signalent, plus Nzela est précise. Elle fonctionne partout dans le monde.', style: TextStyle(fontSize: 15, height: 1.4)),
+          const Text('Plus il y a d’usagers qui signalent, plus Nzela est précise. Pensée pour la réalité de nos routes, elle fonctionne en tout lieu.', style: TextStyle(fontSize: 15, height: 1.4)),
           const SizedBox(height: 28),
           const Divider(),
           const SizedBox(height: 24),
@@ -703,10 +702,8 @@ class AboutScreen extends StatelessWidget {
           const SizedBox(height: 14),
           const Center(child: Text('Application créée par', style: TextStyle(fontSize: 14))),
           const Center(child: Text('MD David', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800))),
-          const SizedBox(height: 24),
-          const Text('Compétences', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
-          const SizedBox(height: 10),
-          ...skills.map((t) => bullet(Icons.star, navy, t)),
+          const SizedBox(height: 4),
+          const Center(child: Text('Stratège en Solution Digitale\nData Scientist, Développeur', textAlign: TextAlign.center, style: TextStyle(fontSize: 15))),
           const SizedBox(height: 20),
           const Center(child: Text('Version 1.4.0\nCartes : OpenStreetMap. Itinéraires : OSRM. Lieux : Photon.', textAlign: TextAlign.center, style: TextStyle(fontSize: 12))),
         ]),
