@@ -232,7 +232,7 @@ class NzelaApp extends StatelessWidget {
         title: 'Nzela',
         debugShowCheckedModeBanner: false,
         theme: ThemeData(useMaterial3: true, colorScheme: ColorScheme.fromSeed(seedColor: navy, primary: navy)),
-        home: const Shell(),
+        home: const Splash(),
       );
 }
 
@@ -327,6 +327,48 @@ class PlaceField extends StatelessWidget {
           decoration: InputDecoration(hintText: hint, filled: true, fillColor: Colors.white, prefixIcon: const Icon(Icons.search), border: OutlineInputBorder(borderRadius: BorderRadius.circular(16), borderSide: BorderSide.none)),
         ),
         onSelected: onPick,
+      );
+}
+
+class Splash extends StatefulWidget {
+  const Splash({super.key});
+  @override
+  State<Splash> createState() => _SplashState();
+}
+
+class _SplashState extends State<Splash> {
+  @override
+  void initState() {
+    super.initState();
+    Future.delayed(const Duration(milliseconds: 2800), () {
+      if (!mounted) return;
+      Navigator.pushReplacement(
+          context,
+          PageRouteBuilder(
+              transitionDuration: const Duration(milliseconds: 500),
+              pageBuilder: (_, __, ___) => const Shell(),
+              transitionsBuilder: (_, a, __, c) => FadeTransition(opacity: a, child: c)));
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        backgroundColor: yel,
+        body: Center(
+          child: TweenAnimationBuilder<double>(
+            tween: Tween(begin: 0, end: 1),
+            duration: const Duration(milliseconds: 1000),
+            curve: Curves.easeOut,
+            builder: (_, v, child) => Opacity(opacity: v, child: Transform.scale(scale: 0.8 + 0.2 * v, child: child)),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              ClipRRect(borderRadius: BorderRadius.circular(48), child: Image.asset('assets/icon.png', width: 220, height: 220)),
+              const SizedBox(height: 28),
+              const Text('Nzela', style: TextStyle(fontSize: 44, fontWeight: FontWeight.w800, color: navy)),
+              const SizedBox(height: 6),
+              const Text('La route avant de partir.', style: TextStyle(fontSize: 18, color: navy)),
+            ]),
+          ),
+        ),
       );
 }
 
@@ -619,25 +661,54 @@ class _ProfileTabState extends State<ProfileTab> {
 
 class AboutScreen extends StatelessWidget {
   const AboutScreen({super.key});
+  static const skills = ['Stratège en Solution Digitale', 'Data Scientist', 'Développeur'];
+  static const help = [
+    'Voir les bouchons autour de vous, signalés par les autres usagers.',
+    'Être alerté en rouge quand plusieurs personnes signalent le même endroit.',
+    'Vérifier un lieu avant de partir : tapez son nom et consultez ses alertes.',
+    'Obtenir le meilleur itinéraire, calculé en tenant compte des alertes de chaque trajet.',
+    'Choisir le moyen le plus rapide selon votre pays : taxi, bus, moto, métro ou marche.',
+    'Être guidé dans l’application, sans la quitter.',
+    'Signaler un bouchon, un accident ou une route inondée en quelques secondes.',
+  ];
+  Widget bullet(IconData i, Color c, String t) => Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [Icon(i, color: c, size: 20), const SizedBox(width: 10), Expanded(child: Text(t, style: const TextStyle(fontSize: 15)))]));
+
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(title: const Text('À propos')),
         body: ListView(padding: const EdgeInsets.all(24), children: [
-          const Center(child: CircleAvatar(radius: 70, backgroundImage: AssetImage('assets/md_david.jpg'))),
+          Center(child: ClipRRect(borderRadius: BorderRadius.circular(44), child: Image.asset('assets/icon.png', width: 220, height: 220))),
           const SizedBox(height: 16),
-          const Center(child: Text('MD David', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800))),
-          const SizedBox(height: 4),
-          const Center(child: Text('Stratège en Solution Digitale\nData Scientist, Développeur', textAlign: TextAlign.center, style: TextStyle(fontSize: 16))),
+          const Center(child: Text('Nzela', style: TextStyle(fontSize: 36, fontWeight: FontWeight.w800))),
+          const Center(child: Text('La route avant de partir.', style: TextStyle(fontSize: 16))),
           const SizedBox(height: 28),
-          const Text('Nzela', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+          const Text('Pourquoi Nzela ?', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
           const SizedBox(height: 8),
-          const Text('Nzela (« route » en lingala) aide à éviter les embouteillages, partout dans le monde.\n\n'
-              '• Carte avec les bouchons signalés par les usagers.\n'
-              '• Alerte rouge quand plusieurs personnes signalent le même lieu.\n'
-              '• Alertes de n’importe quel lieu, avec suggestions.\n'
-              '• Meilleur itinéraire selon les alertes, avec navigation dans l’application.\n'
-              '• Conseil du moyen de transport le plus rapide selon votre pays : taxi, bus, moto, métro ou marche.\n\n'
-              'Application créée par MD David.\nVersion 1.3.0\nCartes : OpenStreetMap. Itinéraires : OSRM. Recherche de lieux : Photon.'),
+          const Text(
+              'Nzela (« route » en lingala) est une application communautaire qui vous aide à éviter les embouteillages, avant de partir et pendant le trajet.\n\n'
+              'Les embouteillages font perdre des heures chaque semaine, du carburant et beaucoup de patience. Avec Nzela, ce sont les usagers eux-mêmes qui vous disent où ça bloque, et l’application en tire le meilleur chemin pour vous.',
+              style: TextStyle(fontSize: 15, height: 1.4)),
+          const SizedBox(height: 16),
+          const Text('Comment elle vous aide', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 10),
+          ...help.map((t) => bullet(Icons.check_circle, grn, t)),
+          const SizedBox(height: 6),
+          const Text('Plus il y a d’usagers qui signalent, plus Nzela est précise. Elle fonctionne partout dans le monde.', style: TextStyle(fontSize: 15, height: 1.4)),
+          const SizedBox(height: 28),
+          const Divider(),
+          const SizedBox(height: 24),
+          const Center(child: CircleAvatar(radius: 56, backgroundImage: AssetImage('assets/md_david.jpg'))),
+          const SizedBox(height: 14),
+          const Center(child: Text('Application créée par', style: TextStyle(fontSize: 14))),
+          const Center(child: Text('MD David', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800))),
+          const SizedBox(height: 24),
+          const Text('Compétences', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 10),
+          ...skills.map((t) => bullet(Icons.star, navy, t)),
+          const SizedBox(height: 20),
+          const Center(child: Text('Version 1.4.0\nCartes : OpenStreetMap. Itinéraires : OSRM. Lieux : Photon.', textAlign: TextAlign.center, style: TextStyle(fontSize: 12))),
         ]),
       );
 }
